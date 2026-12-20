@@ -68,13 +68,11 @@ def parse_inversor(payload):
     now_dt = datetime.now(timezone.utc)
     bucket_10m = int(now_dt.timestamp()) // 600
     slot_dt = datetime.fromtimestamp(bucket_10m * 600, tz=timezone.utc)
-    rec_id = f"inv_agroelpinel_{bucket_10m}"
 
     hay_red = red_v >= GRID_MIN_V
     modo_txt = "Con red" if hay_red else "CORTE DE LUZ"
 
-    return {
-        "id": rec_id,
+    base = {
         "equipo": EQUIPO,
         "estado": estado,
         "red_w": round(red_w, 1),
@@ -87,9 +85,12 @@ def parse_inversor(payload):
         "pv_total_kwh": round(pv_total_kwh, 2),
         "red_total_kwh": round(red_total_kwh, 2),
         "carga_total_kwh": round(carga_total_kwh, 2),
-        "fecha_hora": slot_dt.isoformat(),
         "notas": f"Auto 24/7 ({modo_txt} • {estado} • Red {red_v:.0f}V)",
-    }, hay_red
+    }
+
+    row_live = {**base, "id": "inv_agroelpinel_live", "fecha_hora": now_dt.isoformat()}
+    row_hist = {**base, "id": f"inv_agroelpinel_{bucket_10m}", "fecha_hora": slot_dt.isoformat()}
+    return [row_live, row_hist], row_live, hay_red
 
 
 def send_ntfy_alert(topic, title, message, priority="5", tags="zap,rotating_light"):
@@ -114,7 +115,7 @@ def send_ntfy_alert(topic, title, message, priority="5", tags="zap,rotating_ligh
         print(f"ERROR enviando alerta ntfy: {e}")
 
 
-def upsert_energia(row, sb_url, sb_key):
+def upsert_energia(rows, sb_url, sb_key):
     url = sb_url.rstrip("/") + "/rest/v1/energia?on_conflict=id"
     headers = {
         "apikey": sb_key,
@@ -124,7 +125,7 @@ def upsert_energia(row, sb_url, sb_key):
     }
     req = urllib.request.Request(
         url,
-        data=json.dumps([row]).encode("utf-8"),
+        data=json.dumps(rows).encode("utf-8"),
         headers=headers,
         method="POST",
     )
@@ -143,7 +144,7 @@ def main():
     ntfy_topic = (os.environ.get("NTFY_TOPIC") or "").strip()
 
     payload = fetch_inversor(inversor_url)
-    row, hay_red = parse_inversor(payload)
+    rows, row, hay_red = parse_inversor(payload)
     print(
         f"Lectura inversor: {row['equipo']} | {row['estado']} | "
         f"Red {row['red_w']:.0f}W ({row['red_v']:.0f}V) | "
@@ -161,8 +162,8 @@ def main():
             tags="zap,rotating_light",
         )
 
-    upsert_energia(row, sb_url, sb_key)
-    print("SYNC INVERSOR 24/7 OK -> lectura guardada en Supabase (tabla energia).")
+    upsert_energia(rows, sb_url, sb_key)
+    print("SYNC INVERSOR 24/7 OK -> fila live + historial 10m guardados en Supabase.")
 
 
 if __name__ == "__main__":
