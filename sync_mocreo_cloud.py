@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 API_BASE = "https://api.mocreo.com/v1/public/devices"
 DEFAULT_DEVICE_IDS = ["MC28372FAEBBD4"]  # Nevera Vacuna (NS1)
+TEMP_MIN = float(os.environ.get("TEMP_MIN") or "2.0")
+TEMP_MAX = float(os.environ.get("TEMP_MAX") or "8.0")
 
 
 def get_env_required(name):
@@ -62,7 +64,7 @@ def parse_reading(res):
     rssi_txt = f" • Wi-Fi {rssi} dBm" if rssi is not None else ""
     cal_txt = f" • Cal {offset:+.1f}°C" if offset else ""
 
-    return {
+    row = {
         "id": rec_id,
         "equipo": name,
         "temperatura": temp_c,
@@ -70,6 +72,29 @@ def parse_reading(res):
         "fecha_hora": slot_dt.isoformat(),
         "notas": f"Auto 24/7 ({status_txt}{rssi_txt}{cal_txt})",
     }
+    return row, online
+
+
+def send_ntfy_alert(topic, title, message, priority="5", tags="rotating_light,thermometer"):
+    if not topic:
+        return
+    url = f"https://ntfy.sh/{topic}"
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        headers={
+            "Title": title.replace("°", "").encode("ascii", "ignore").decode("ascii"),
+            "Priority": str(priority),
+            "Tags": tags,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            _ = resp.read()
+        print(f"ALERTA ntfy enviada -> {title}")
+    except Exception as e:
+        print(f"ERROR enviando alerta ntfy: {e}")
 
 
 def upsert_cold_chain(rows, sb_url, sb_key):
@@ -98,6 +123,7 @@ def main():
     api_key = get_env_required("MOCREO_API_KEY")
     sb_url = get_env_required("SUPABASE_URL")
     sb_key = get_env_required("SUPABASE_KEY")
+    ntfy_topic = (os.environ.get("NTFY_TOPIC") or "").strip()
 
     raw_ids = (os.environ.get("MOCREO_DEVICE_IDS") or "").strip()
     device_ids = [d.strip() for d in raw_ids.split(",") if d.strip()] or DEFAULT_DEVICE_IDS
@@ -105,9 +131,27 @@ def main():
     rows = []
     for dev_id in device_ids:
         res = fetch_mocreo_device(dev_id, api_key)
-        row = parse_reading(res)
+        row, online = parse_reading(res)
         rows.append(row)
         print(f"Lectura: {row['equipo']} -> {row['temperatura']:.2f} °C | {row['fecha_hora']} | {row['notas']}")
+
+        if not online:
+            send_ntfy_alert(
+                ntfy_topic,
+                f"Sin conexion: {row['equipo']}",
+                f"El sensor {row['equipo']} aparece SIN CONEXION. Ultima temperatura registrada: {row['temperatura']:.2f} °C.",
+                priority="4",
+                tags="warning,electric_plug",
+            )
+        elif row["temperatura"] < TEMP_MIN or row["temperatura"] > TEMP_MAX:
+            estado = "ALTA" if row["temperatura"] > TEMP_MAX else "BAJA"
+            send_ntfy_alert(
+                ntfy_topic,
+                f"ALERTA {estado}: {row['equipo']} ({row['temperatura']:.2f} °C)",
+                f"La nevera {row['equipo']} esta en {row['temperatura']:.2f} °C, fuera del rango seguro ({TEMP_MIN:.1f} °C a {TEMP_MAX:.1f} °C). Revisar de inmediato.",
+                priority="5",
+                tags="rotating_light,thermometer",
+            )
 
     if not rows:
         print("No se obtuvieron lecturas.")
