@@ -1,0 +1,169 @@
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+EQUIPO = "AGROELPINELCA"
+GRID_MIN_V = float(os.environ.get("GRID_MIN_V") or "50.0")  # < 50V = corte de luz
+
+
+def get_env_required(name):
+    val = (os.environ.get(name) or "").strip()
+    if not val:
+        raise ValueError(f"Falta la variable de entorno secreta: {name}")
+    return val
+
+
+def fetch_inversor(url):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "ElPinel-CloudSync/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    if data.get("code") != 0 or not data.get("data"):
+        raise RuntimeError(f"Respuesta inesperada de ValueClouds (code={data.get('code')})")
+    return data["data"]
+
+
+def _extract_map(pars):
+    out = {}
+    for group in (pars or {}).values():
+        if not isinstance(group, list):
+            continue
+        for item in group:
+            if isinstance(item, dict) and item.get("id"):
+                out[item["id"]] = item.get("val")
+    return out
+
+
+def _to_float(val, default=0.0):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_inversor(payload):
+    m = _extract_map(payload.get("pars"))
+    estado = str(m.get("status") or "Desconocido").strip()
+
+    red_w = _to_float(m.get("grid_active_sell_power"))
+    red_v = _to_float(m.get("gd_grid_voltage"))
+    pv_w = _to_float(m.get("pv_output_power"))
+    pv_v = _to_float(m.get("pv_voltage"))
+    bateria_w = _to_float(m.get("battery_active_discharging_power"))
+    carga_w = _to_float(m.get("load_active_power"))
+    inversor_v = _to_float(m.get("bc_phase_a_inverter_voltage"))
+    pv_total_kwh = _to_float(m.get("energy_total"))
+    red_total_kwh = _to_float(m.get("energy_total_from_grid"))
+    carga_total_kwh = _to_float(m.get("load_energy_total"))
+
+    now_dt = datetime.now(timezone.utc)
+    bucket_10m = int(now_dt.timestamp()) // 600
+    slot_dt = datetime.fromtimestamp(bucket_10m * 600, tz=timezone.utc)
+    rec_id = f"inv_agroelpinel_{bucket_10m}"
+
+    hay_red = red_v >= GRID_MIN_V
+    modo_txt = "Con red" if hay_red else "CORTE DE LUZ"
+
+    return {
+        "id": rec_id,
+        "equipo": EQUIPO,
+        "estado": estado,
+        "red_w": round(red_w, 1),
+        "red_v": round(red_v, 1),
+        "pv_w": round(pv_w, 1),
+        "pv_v": round(pv_v, 1),
+        "bateria_w": round(bateria_w, 1),
+        "carga_w": round(carga_w, 1),
+        "inversor_v": round(inversor_v, 1),
+        "pv_total_kwh": round(pv_total_kwh, 2),
+        "red_total_kwh": round(red_total_kwh, 2),
+        "carga_total_kwh": round(carga_total_kwh, 2),
+        "fecha_hora": slot_dt.isoformat(),
+        "notas": f"Auto 24/7 ({modo_txt} • {estado} • Red {red_v:.0f}V)",
+    }, hay_red
+
+
+def send_ntfy_alert(topic, title, message, priority="5", tags="zap,rotating_light"):
+    if not topic:
+        return
+    url = f"https://ntfy.sh/{topic}"
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        headers={
+            "Title": title.encode("ascii", "ignore").decode("ascii"),
+            "Priority": str(priority),
+            "Tags": tags,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            _ = resp.read()
+        print(f"ALERTA ntfy enviada -> {title}")
+    except Exception as e:
+        print(f"ERROR enviando alerta ntfy: {e}")
+
+
+def upsert_energia(row, sb_url, sb_key):
+    url = sb_url.rstrip("/") + "/rest/v1/energia?on_conflict=id"
+    headers = {
+        "apikey": sb_key,
+        "Authorization": f"Bearer {sb_key}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=minimal",
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps([row]).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            _ = resp.read()
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"HTTP {e.code}: {body}")
+
+
+def main():
+    inversor_url = get_env_required("INVERSOR_URL")
+    sb_url = get_env_required("SUPABASE_URL")
+    sb_key = get_env_required("SUPABASE_KEY")
+    ntfy_topic = (os.environ.get("NTFY_TOPIC") or "").strip()
+
+    payload = fetch_inversor(inversor_url)
+    row, hay_red = parse_inversor(payload)
+    print(
+        f"Lectura inversor: {row['equipo']} | {row['estado']} | "
+        f"Red {row['red_w']:.0f}W ({row['red_v']:.0f}V) | "
+        f"PV {row['pv_w']:.0f}W | Carga {row['carga_w']:.0f}W | "
+        f"Bat {row['bateria_w']:.0f}W"
+    )
+
+    if not hay_red:
+        send_ntfy_alert(
+            ntfy_topic,
+            f"CORTE DE LUZ: {row['equipo']}",
+            f"Sin red electrica ({row['red_v']:.0f}V). Estado: {row['estado']}. "
+            f"Carga: {row['carga_w']:.0f}W | Solar: {row['pv_w']:.0f}W | Bateria: {row['bateria_w']:.0f}W.",
+            priority="5",
+            tags="zap,rotating_light",
+        )
+
+    upsert_energia(row, sb_url, sb_key)
+    print("SYNC INVERSOR 24/7 OK -> lectura guardada en Supabase (tabla energia).")
+
+
+if __name__ == "__main__":
+    main()
