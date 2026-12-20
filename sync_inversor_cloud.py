@@ -6,7 +6,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 EQUIPO = "AGROELPINELCA"
-GRID_MIN_V = float(os.environ.get("GRID_MIN_V") or "50.0")  # < 50V = corte de luz
+GRID_MIN_V = float(os.environ.get("GRID_MIN_V") or "50.0")  # < 50V = sin red electrica
+INV_MIN_V = float(os.environ.get("INV_MIN_V") or "50.0")    # < 50V = inversor sin salida
 
 
 def get_env_required(name):
@@ -30,6 +31,27 @@ def fetch_inversor(url):
     if data.get("code") != 0 or not data.get("data"):
         raise RuntimeError(f"Respuesta inesperada de ValueClouds (code={data.get('code')})")
     return data["data"]
+
+
+def get_prev_live_row(sb_url, sb_key):
+    url = sb_url.rstrip("/") + "/rest/v1/energia?id=eq.inv_agroelpinel_live&select=red_v,inversor_v,estado,notas&limit=1"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "apikey": sb_key,
+            "Authorization": f"Bearer {sb_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(data, list) and data:
+            return data[0]
+    except Exception as e:
+        print(f"Aviso leyendo estado previo: {e}")
+    return None
 
 
 def _extract_map(pars):
@@ -70,7 +92,13 @@ def parse_inversor(payload):
     slot_dt = datetime.fromtimestamp(bucket_10m * 600, tz=timezone.utc)
 
     hay_red = red_v >= GRID_MIN_V
-    modo_txt = "Con red" if hay_red else "CORTE DE LUZ"
+    hay_respaldo = inversor_v >= INV_MIN_V
+    if hay_red:
+        modo_txt = "Con red"
+    elif hay_respaldo:
+        modo_txt = "Sin red (con respaldo)"
+    else:
+        modo_txt = "APAGON TOTAL"
 
     base = {
         "equipo": EQUIPO,
@@ -90,10 +118,10 @@ def parse_inversor(payload):
 
     row_live = {**base, "id": "inv_agroelpinel_live", "fecha_hora": now_dt.isoformat()}
     row_hist = {**base, "id": f"inv_agroelpinel_{bucket_10m}", "fecha_hora": slot_dt.isoformat()}
-    return [row_live, row_hist], row_live, hay_red
+    return [row_live, row_hist], row_live, hay_red, hay_respaldo
 
 
-def send_ntfy_alert(topic, title, message, priority="5", tags="zap,rotating_light"):
+def send_ntfy_alert(topic, title, message, priority="3", tags="zap"):
     if not topic:
         return
     url = f"https://ntfy.sh/{topic}"
@@ -110,7 +138,7 @@ def send_ntfy_alert(topic, title, message, priority="5", tags="zap,rotating_ligh
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             _ = resp.read()
-        print(f"ALERTA ntfy enviada -> {title}")
+        print(f"ALERTA ntfy enviada (p={priority}) -> {title}")
     except Exception as e:
         print(f"ERROR enviando alerta ntfy: {e}")
 
@@ -143,23 +171,58 @@ def main():
     sb_key = get_env_required("SUPABASE_KEY")
     ntfy_topic = (os.environ.get("NTFY_TOPIC") or "").strip()
 
-    payload = fetch_inversor(inversor_url)
-    rows, row, hay_red = parse_inversor(payload)
+    prev = get_prev_live_row(sb_url, sb_key)
+    prev_hay_red = (_to_float(prev.get("red_v")) >= GRID_MIN_V) if prev else True
+
+    try:
+        payload = fetch_inversor(inversor_url)
+    except Exception as e:
+        print(f"ERROR inversor sin respuesta: {e}")
+        send_ntfy_alert(
+            ntfy_topic,
+            f"SIN RESPUESTA INVERSOR: {EQUIPO}",
+            f"El inversor {EQUIPO} no respondio en ValueClouds. Posible apagon o caida de internet en la tienda.",
+            priority="5",
+            tags="rotating_light,warning",
+        )
+        sys.exit(1)
+
+    rows, row, hay_red, hay_respaldo = parse_inversor(payload)
     print(
         f"Lectura inversor: {row['equipo']} | {row['estado']} | "
         f"Red {row['red_w']:.0f}W ({row['red_v']:.0f}V) | "
-        f"PV {row['pv_w']:.0f}W | Carga {row['carga_w']:.0f}W | "
-        f"Bat {row['bateria_w']:.0f}W"
+        f"Inv {row['inversor_v']:.1f}V | PV {row['pv_w']:.0f}W | "
+        f"Carga {row['carga_w']:.0f}W | Bat {row['bateria_w']:.0f}W"
     )
 
-    if not hay_red:
+    if not hay_red and not hay_respaldo:
+        # Unico caso critico de energia: ni red ni salida del inversor
         send_ntfy_alert(
             ntfy_topic,
-            f"CORTE DE LUZ: {row['equipo']}",
-            f"Sin red electrica ({row['red_v']:.0f}V). Estado: {row['estado']}. "
-            f"Carga: {row['carga_w']:.0f}W | Solar: {row['pv_w']:.0f}W | Bateria: {row['bateria_w']:.0f}W.",
+            f"APAGON TOTAL: {row['equipo']}",
+            f"Sin red ({row['red_v']:.0f}V) y sin salida del inversor ({row['inversor_v']:.1f}V). "
+            f"Estado: {row['estado']}. Revisar la tienda y la cava.",
             priority="5",
-            tags="zap,rotating_light",
+            tags="rotating_light,zap",
+        )
+    elif not hay_red and prev_hay_red:
+        # Aviso tranquilo una sola vez al cambiar a respaldo (sin alarma exagerada)
+        send_ntfy_alert(
+            ntfy_topic,
+            f"Sin red (con respaldo): {row['equipo']}",
+            f"Se fue la red ({row['red_v']:.0f}V), pero el inversor mantiene energia ({row['inversor_v']:.1f}V). "
+            f"Carga: {row['carga_w']:.0f}W | Solar: {row['pv_w']:.0f}W.",
+            priority="3",
+            tags="zap",
+        )
+    elif hay_red and not prev_hay_red:
+        # Aviso tranquilo una sola vez cuando vuelve la red
+        send_ntfy_alert(
+            ntfy_topic,
+            f"Luz restablecida: {row['equipo']}",
+            f"Volvio la red electrica ({row['red_v']:.0f}V). Estado: {row['estado']}.",
+            priority="3",
+            tags="white_check_mark,zap",
         )
 
     upsert_energia(rows, sb_url, sb_key)
