@@ -22,4 +22,5 @@ jobs:
           MOCREO_API_KEY: ${{ secrets.MOCREO_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python sync_mocreo_cloud.py
